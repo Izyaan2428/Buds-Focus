@@ -1,0 +1,8 @@
+# Local logs and personal calibration/settings
+session_log.jsonl
+session_log.jsonl.prev
+config.json
+
+# Python cache
+__pycache__/
+*.py[cod]
