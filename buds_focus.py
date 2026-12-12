@@ -6,7 +6,6 @@ import os
 import queue
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -221,38 +220,70 @@ def q_average(quats):
 
 
 # ---------------------------------------------------------------------------
-# Bluetooth Discovery (Windows SDP)
+# Bluetooth Discovery (Native Windows BluetoothAPIs.dll — zero subprocesses)
 # ---------------------------------------------------------------------------
 
 def discover_buds_mac() -> tuple[str, str] | None:
-    cmd = (
-        "Get-PnpDevice -Class Bluetooth | "
-        "Where-Object { $_.FriendlyName -match 'Buds' -and $_.InstanceId -match 'BTHENUM\\\\DEV_([0-9A-F]{12})' } | "
-        "Select-Object -First 1 FriendlyName, InstanceId | ConvertTo-Csv -NoTypeInformation"
-    )
     try:
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", cmd],
-            text=True,
-            creationflags=0x08000000,
-        )
-    except Exception:
+        bth = ctypes.WinDLL("BluetoothAPIs.dll")
+    except OSError:
         return None
-    lines = [l.strip() for l in out.splitlines() if l.strip()]
-    if len(lines) < 2:
+
+    class SYSTEMTIME(ctypes.Structure):
+        _fields_ = [
+            ("wYear", wintypes.WORD), ("wMonth", wintypes.WORD), ("wDayOfWeek", wintypes.WORD),
+            ("wDay", wintypes.WORD), ("wHour", wintypes.WORD), ("wMinute", wintypes.WORD),
+            ("wSecond", wintypes.WORD), ("wMilliseconds", wintypes.WORD),
+        ]
+
+    class BLUETOOTH_DEVICE_SEARCH_PARAMS(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("fReturnAuthenticated", wintypes.BOOL),
+            ("fReturnRemembered", wintypes.BOOL), ("fReturnUnknown", wintypes.BOOL),
+            ("fReturnConnected", wintypes.BOOL), ("fIssueInquiry", wintypes.BOOL),
+            ("cTimeoutMultiplier", ctypes.c_ubyte), ("hRadio", wintypes.HANDLE),
+        ]
+
+    class BLUETOOTH_DEVICE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("Address", ctypes.c_uint64),
+            ("ulClassofDevice", wintypes.ULONG), ("fConnected", wintypes.BOOL),
+            ("fRemembered", wintypes.BOOL), ("fAuthenticated", wintypes.BOOL),
+            ("stLastSeen", SYSTEMTIME), ("stLastUsed", SYSTEMTIME),
+            ("szName", wintypes.WCHAR * 248),
+        ]
+
+    bth.BluetoothFindFirstDevice.restype = wintypes.HANDLE
+    bth.BluetoothFindNextDevice.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    bth.BluetoothFindDeviceClose.argtypes = [wintypes.HANDLE]
+
+    sp = BLUETOOTH_DEVICE_SEARCH_PARAMS()
+    sp.dwSize = ctypes.sizeof(sp)
+    sp.fReturnAuthenticated = True
+    sp.fReturnRemembered = True
+    sp.fReturnConnected = True
+
+    di = BLUETOOTH_DEVICE_INFO()
+    di.dwSize = ctypes.sizeof(di)
+
+    h = bth.BluetoothFindFirstDevice(ctypes.byref(sp), ctypes.byref(di))
+    if not h:
         return None
-    parts = [p.strip('"') for p in lines[1].split(",")]
-    if len(parts) < 2:
-        return None
-    name, inst = parts[0], parts[1]
-    idx = inst.find("DEV_")
-    if idx == -1:
-        return None
-    raw_mac = inst[idx + 4 : idx + 16]
-    if len(raw_mac) != 12:
-        return None
-    mac = ":".join(raw_mac[i : i + 2] for i in range(0, 12, 2))
-    return name, mac
+
+    best = None
+    try:
+        while True:
+            name = di.szName or ""
+            if "buds" in name.lower():
+                mac = ":".join(f"{(di.Address >> (8 * i)) & 0xFF:02X}" for i in range(5, -1, -1))
+                best = (name, mac)
+                if di.fConnected:
+                    break
+            if not bth.BluetoothFindNextDevice(h, ctypes.byref(di)):
+                break
+    finally:
+        bth.BluetoothFindDeviceClose(h)
+    return best
 
 
 def find_rfcomm_channel(mac: str, uuid_str: str) -> int | None:
@@ -355,19 +386,6 @@ def find_rfcomm_channel(mac: str, uuid_str: str) -> int | None:
     return None
 
 
-def close_samsung_buds_app():
-    for exe in ("QuickControls.exe", "BudsManager.exe"):
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", exe],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=0x08000000,
-            )
-        except Exception:
-            pass
-
-
 # ---------------------------------------------------------------------------
 # Buds IMU Streamer
 # ---------------------------------------------------------------------------
@@ -430,7 +448,7 @@ class BudsIMUClient:
             sock.connect((self.mac, port))
         except OSError as e:
             if getattr(e, "winerror", None) == 10048:
-                self.on_status("Samsung Galaxy Buds app is holding the channel.")
+                self.on_status("Close the Samsung Galaxy Buds app, then click Reconnect.")
                 if self.on_busy:
                     self.on_busy(True)
             else:
@@ -555,20 +573,31 @@ class MONITORINFO(ctypes.Structure):
 IGNORED_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "Windows.UI.Core.CoreWindow"}
 IGNORED_TITLES = {"Buds Focus", "Windows Input Experience", "Program Manager", "Settings", "PowerToys Quick Access (Preview)", "Command Palette"}
 
-TYPING_VKS = (
-    list(range(0x30, 0x3A))
-    + list(range(0x41, 0x5B))
-    + [0x08, 0x0D, 0x20, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xDB, 0xDC, 0xDD, 0xDE]
-)
 
-DISARM_VKS = (
-    [0x01, 0x02, 0x04, 0x08, 0x09, 0x0D, 0x11, 0x12, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E]
-    + list(range(0x30, 0x3A))
-    + list(range(0x41, 0x5B))
-    + [0x5B, 0x5C, 0xA1]
-    + list(range(0x70, 0x80))
-    + [0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE]
-)
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def get_last_input_tick() -> int:
+    """Return Windows tick count (ms) of the last user input without inspecting any keys."""
+    lii = LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if user32.GetLastInputInfo(ctypes.byref(lii)):
+        return int(lii.dwTime)
+    return 0
+
+
+def get_idle_seconds() -> float:
+    tick = get_last_input_tick()
+    if tick == 0:
+        return 999.0
+    now_ms = kernel32.GetTickCount()
+    diff_ms = (now_ms - tick) & 0xFFFFFFFF
+    return diff_ms / 1000.0
+
+
+def is_lshift_down() -> bool:
+    return bool(user32.GetAsyncKeyState(0xA0) & 0x8000)
 
 
 def get_monitors() -> list[dict]:
@@ -638,36 +667,8 @@ def is_real_app_window(hwnd: int) -> bool:
     return True
 
 
-def is_typing_now() -> bool:
-    for vk in TYPING_VKS:
-        if user32.GetAsyncKeyState(vk) & 0x8000:
-            return True
-    return False
-
-
-def is_mouse_clicked_now() -> bool:
-    return bool((user32.GetAsyncKeyState(0x01) & 0x8000) or (user32.GetAsyncKeyState(0x02) & 0x8000))
-
-
-def is_lshift_down() -> bool:
-    return bool(user32.GetAsyncKeyState(0xA0) & 0x8000)
-
-
-def find_disarm_vk() -> int:
-    for vk in DISARM_VKS:
-        if user32.GetAsyncKeyState(vk) & 0x8000:
-            return vk
-    return 0
-
-
-def is_hotkey_down(vk: int) -> bool:
-    ctrl = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
-    alt = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
-    key = bool(user32.GetAsyncKeyState(vk) & 0x8000)
-    return ctrl and alt and key
-
-
 def focus_window(hwnd: int, move_cursor: bool = False, zone_rect: tuple[int, int, int, int] | None = None) -> bool:
+    """Switch focus using standard Windows APIs (no cross-process thread attaching)."""
     if not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
         return False
 
@@ -678,28 +679,10 @@ def focus_window(hwnd: int, move_cursor: bool = False, zone_rect: tuple[int, int
     if fg == hwnd:
         return True
 
-    cur_tid = kernel32.GetCurrentThreadId()
-    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
-    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
-
-    attached_fg = False
-    attached_tgt = False
-    try:
-        if fg_tid and fg_tid != cur_tid:
-            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
-        if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
-            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
-
+    user32.SwitchToThisWindow(hwnd, True)
+    if user32.GetForegroundWindow() != hwnd:
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
-
-        if user32.GetForegroundWindow() != hwnd:
-            user32.SwitchToThisWindow(hwnd, True)
-    finally:
-        if attached_fg:
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
-        if attached_tgt:
-            user32.AttachThreadInput(cur_tid, tgt_tid, False)
 
     if move_cursor:
         center = get_window_center(hwnd)
@@ -744,8 +727,12 @@ def move_window_to_rect(hwnd: int, target_work: tuple[int, int, int, int], fill_
 # ---------------------------------------------------------------------------
 
 WM_DESTROY = 0x0002
+WM_HOTKEY = 0x0312
 WM_USER = 0x0400
 WM_TRAY = WM_USER + 20
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
@@ -847,14 +834,16 @@ def create_dot_icon(r: int, g: int, b: int) -> int:
 
 
 class SystemTray:
-    def __init__(self, on_show, on_recenter, on_pause, on_quit):
+    def __init__(self, on_show, on_recenter, on_pause, on_quit, on_hotkey=None):
         self.on_show = on_show
         self.on_recenter = on_recenter
         self.on_pause = on_pause
         self.on_quit = on_quit
+        self.on_hotkey = on_hotkey
         self._hwnd = 0
         self._icons = {}
         self._current_state = None
+        self._registered_hotkeys = []
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -872,6 +861,12 @@ class SystemTray:
         user32.RegisterClassW(ctypes.byref(wc))
 
         self._hwnd = user32.CreateWindowExW(0, cls_name, "BudsFocusTray", 0, 0, 0, 0, 0, 0, 0, hinst, 0)
+        # Register official Windows global hotkeys (zero keystroke polling)
+        mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+        for hk_id, vk in [(1, 0x31), (2, 0x32), (3, 0x52), (4, 0x50), (5, 0x53)]:
+            if user32.RegisterHotKey(self._hwnd, hk_id, mods, vk):
+                self._registered_hotkeys.append(hk_id)
+
         self._icons = {
             "main": create_dot_icon(56, 189, 248),
             "left": create_dot_icon(167, 139, 250),
@@ -896,6 +891,9 @@ class SystemTray:
             user32.DispatchMessageW(ctypes.byref(msg))
 
     def _proc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_HOTKEY and self.on_hotkey:
+            self.on_hotkey(int(wparam))
+            return 0
         if msg == WM_TRAY:
             if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
                 self.on_show()
@@ -903,6 +901,9 @@ class SystemTray:
                 self._show_menu()
             return 0
         if msg == WM_DESTROY:
+            for hk_id in self._registered_hotkeys:
+                user32.UnregisterHotKey(hwnd, hk_id)
+            self._registered_hotkeys.clear()
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1164,10 +1165,11 @@ class BudsFocusApp:
         self.auto_drift_total_deg = 0.0
         self.last_drift_log = 0.0
 
-        # Left Shift throw state
+        # Left Shift throw state (uses GetLastInputInfo tick delta—zero key polling)
         self.lshift_was_down = False
         self.lshift_start = 0.0
         self.lshift_start_blend = 0.0
+        self.lshift_base_tick = 0
         self.lshift_dirty = False
         self.lshift_thrown = False
         self.lshift_armed_logged = False
@@ -1220,6 +1222,7 @@ class BudsFocusApp:
             on_recenter=lambda: self._ui_queue.put(("recenter", None)),
             on_pause=lambda: self._ui_queue.put(("pause", None)),
             on_quit=lambda: self._ui_queue.put(("quit", None)),
+            on_hotkey=lambda hk_id: self._ui_queue.put(("hotkey", hk_id)),
         )
 
         self.client = BudsIMUClient(self._on_quat, self._on_status, self._on_busy, self._on_wear)
@@ -1283,12 +1286,12 @@ class BudsFocusApp:
         )
         self.tab_set_btn.pack(side="left")
 
-        # Busy takeover banner (hidden unless Samsung app holds channel)
+        # Busy notice banner (no process-killing—plain reminder to close Samsung app)
         self.busy_btn = tk.Button(
-            self.root, text="Samsung Buds app is busy — Click to Take Over",
-            command=self._take_over_channel,
+            self.root, text="Close Samsung Galaxy Buds app, then click here to Reconnect",
+            command=self._reconnect,
             bg="#4C1D24", fg="#FECDD3", activebackground="#6B2430", activeforeground=self.TEXT,
-            relief="flat", font=("Segoe UI Semibold", 9), pady=7, cursor="hand2"
+            relief="flat", font=("Segoe UI Semibold", 8), pady=7, cursor="hand2"
         )
 
         # ---- LIVE TAB ----
@@ -1421,7 +1424,7 @@ class BudsFocusApp:
 
         tk.Label(
             self.settings_frame,
-            text="Hotkeys:  Ctrl+Alt+1 Main  ·  Ctrl+Alt+2 Left  ·  Ctrl+Alt+R Recenter\nCtrl+Alt+P Pause  ·  Ctrl+Alt+Space Switch without Buds",
+            text="Hotkeys:  Ctrl+Alt+1 Main  ·  Ctrl+Alt+2 Left  ·  Ctrl+Alt+R Recenter\nCtrl+Alt+P Pause  ·  Ctrl+Alt+S Switch without Buds",
             font=("Segoe UI", 8), fg=self.MUTED, bg=self.BG, justify="center"
         ).pack(fill="x", pady=(2, 0))
 
@@ -1488,12 +1491,6 @@ class BudsFocusApp:
 
     def _on_wear(self, in_ear: bool):
         self._ui_queue.put(("wear", in_ear))
-
-    def _take_over_channel(self):
-        self.busy_btn.pack_forget()
-        self.status_lbl.config(text="Closing Samsung Buds app and reconnecting...")
-        close_samsung_buds_app()
-        self.root.after(300, self._reconnect)
 
     def _on_quat(self, q):
         save_needed = False
@@ -1608,18 +1605,17 @@ class BudsFocusApp:
         self.client = BudsIMUClient(self._on_quat, self._on_status, self._on_busy, self._on_wear)
         self.client.start()
 
-    def _check_hotkeys(self, now: float):
-        bindings = [
-            (0x31, lambda: self._start_cal("main")),
-            (0x32, lambda: self._start_cal("left")),
-            (0x52, self._recenter),
-            (0x50, self._toggle_pause),
-            (0x20, self._fallback_switch_screen),
-        ]
-        for vk, action in bindings:
-            if is_hotkey_down(vk) and now - self.last_hotkey_time.get(vk, 0.0) > 0.35:
-                self.last_hotkey_time[vk] = now
-                action()
+    def _handle_hotkey(self, hk_id: int):
+        if hk_id == 1:
+            self._start_cal("main")
+        elif hk_id == 2:
+            self._start_cal("left")
+        elif hk_id == 3:
+            self._recenter()
+        elif hk_id == 4:
+            self._toggle_pause()
+        elif hk_id == 5:
+            self._fallback_switch_screen()
 
     def _update_lshift_state(self, now: float) -> bool:
         if not self.shift_throw_var.get():
@@ -1629,18 +1625,19 @@ class BudsFocusApp:
         if down and not self.lshift_was_down:
             self.lshift_start = now
             self.lshift_start_blend = self.blend
-            disarm_vk = find_disarm_vk()
-            self.lshift_dirty = disarm_vk != 0
+            self.lshift_base_tick = get_last_input_tick()
+            self.lshift_dirty = False
             self.lshift_thrown = False
             self.lshift_armed_logged = False
-            if self.lshift_dirty:
-                self.logger.log("shift_disarmed", vk=disarm_vk, stage="press")
         elif down:
+            # After 60ms settle, any new input tick means another key/click was pressed -> disarm
             if not self.lshift_dirty:
-                disarm_vk = find_disarm_vk()
-                if disarm_vk != 0:
+                cur_tick = get_last_input_tick()
+                if now - self.lshift_start < 0.06:
+                    self.lshift_base_tick = cur_tick
+                elif cur_tick != self.lshift_base_tick:
                     self.lshift_dirty = True
-                    self.logger.log("shift_disarmed", vk=disarm_vk, stage="hold")
+                    self.logger.log("shift_disarmed", reason="other_input")
         elif self.lshift_was_down:
             if self.lshift_armed_logged and not self.lshift_thrown:
                 self.logger.log(
@@ -1652,7 +1649,7 @@ class BudsFocusApp:
             self.lshift_thrown = False
             self.lshift_armed_logged = False
         self.lshift_was_down = down
-        armed = down and (not self.lshift_dirty) and (not self.lshift_thrown) and (now - self.lshift_start >= 0.04)
+        armed = down and (not self.lshift_dirty) and (not self.lshift_thrown) and (now - self.lshift_start >= 0.06)
         if armed and not self.lshift_armed_logged:
             self.lshift_armed_logged = True
             self.logger.log("shift_armed", start_blend=round(self.lshift_start_blend, 3), active=self.active_zone)
@@ -1789,6 +1786,8 @@ class BudsFocusApp:
                 self._recenter()
             elif kind == "pause":
                 self._toggle_pause()
+            elif kind == "hotkey":
+                self._handle_hotkey(val)
             elif kind == "quit":
                 self._on_close()
                 return False
@@ -1809,12 +1808,11 @@ class BudsFocusApp:
             if not self._drain_ui_queue():
                 return
             now = time.time()
-            self._check_hotkeys(now)
             self.tracker.poll_foreground()
 
-            if is_typing_now():
+            idle_s = get_idle_seconds()
+            if idle_s < 0.35:
                 self.last_type_time = now
-            if is_mouse_clicked_now():
                 self.last_click_time = now
 
             throw_armed = self._update_lshift_state(now)

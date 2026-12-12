@@ -24,5 +24,5 @@ pythonw buds_focus.py
 - `Ctrl + Alt + 2` — Set Left screen angle
 - `Ctrl + Alt + R` — Recenter Main (or 1-key quick calibrate using saved screen gap)
 - `Ctrl + Alt + P` — Pause / Resume
-- `Ctrl + Alt + Space` — Switch screens without Buds
+- `Ctrl + Alt + S` — Switch screens without Buds
 - Hold `Left Shift` + quick head flick — Throw active window to the other screen
